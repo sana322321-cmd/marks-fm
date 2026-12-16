@@ -1,11 +1,30 @@
 import React, { useCallback, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, ChevronUp, Copy, KeyRound, Plus, Trash2, Zap } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Database,
+  Download,
+  KeyRound,
+  Plus,
+  Trash2,
+  Upload,
+  Zap,
+} from 'lucide-react';
 import type { PartKey, PortalConfig, Student, Subject } from '../types';
 import { getInitials, HSC_PRESET_SUBJECTS } from '../utils/grading';
 
 interface AdminSetupProps {
   draft: PortalConfig;
+  storageMode?: 'postgres' | 'file';
   onChange: (next: PortalConfig) => void;
+  onDownloadBackup: () => Promise<void>;
+  onRestoreBackup: (
+    payload: unknown
+  ) => Promise<{ subjects: number; students: number; teachers: number }>;
   onToast: (message: string, tone?: 'ok' | 'er') => void;
 }
 
@@ -309,7 +328,10 @@ StudentItem.displayName = 'StudentItem';
 
 export const AdminSetup: React.FC<AdminSetupProps> = ({
   draft,
+  storageMode = 'file',
   onChange,
+  onDownloadBackup,
+  onRestoreBackup,
   onToast,
 }) => {
   const [newTeacherId, setNewTeacherId] = useState('');
@@ -322,6 +344,17 @@ export const AdminSetup: React.FC<AdminSetupProps> = ({
   const [bulkCommonSubId, setBulkCommonSubId] = useState('');
   const [bulkText, setBulkText] = useState('');
   const [showBulk, setShowBulk] = useState(false);
+  const [downloadingBackup, setDownloadingBackup] = useState(false);
+  const [restoringBackup, setRestoringBackup] = useState(false);
+  const [pendingRestore, setPendingRestore] = useState<{
+    fileName: string;
+    exportedAt?: string;
+    subjects: number;
+    students: number;
+    teachers: number;
+    payload: unknown;
+  } | null>(null);
+  const restoreInputRef = useRef<HTMLInputElement>(null);
 
   const draftRef = useRef(draft);
   draftRef.current = draft;
@@ -578,6 +611,69 @@ export const AdminSetup: React.FC<AdminSetupProps> = ({
     setBulkText('');
     setShowBulk(false);
     onToast(`Added ${parsed.length} students`, 'ok');
+  };
+
+  const handleBackupDownload = async () => {
+    setDownloadingBackup(true);
+    try {
+      await onDownloadBackup();
+    } catch {
+      // Toast already handled by parent
+    } finally {
+      setDownloadingBackup(false);
+    }
+  };
+
+  const handleBackupFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as {
+        exportedAt?: unknown;
+        portal?: {
+          config?: {
+            subjects?: unknown;
+            students?: unknown;
+            teachers?: unknown;
+          };
+        };
+      };
+      const cfg = parsed?.portal?.config;
+      if (
+        !cfg ||
+        !Array.isArray(cfg.subjects) ||
+        !Array.isArray(cfg.students) ||
+        !Array.isArray(cfg.teachers)
+      ) {
+        onToast('Invalid portal backup file format', 'er');
+        return;
+      }
+      setPendingRestore({
+        fileName: file.name,
+        exportedAt: typeof parsed.exportedAt === 'string' ? parsed.exportedAt : undefined,
+        subjects: cfg.subjects.length,
+        students: cfg.students.length,
+        teachers: cfg.teachers.length,
+        payload: parsed,
+      });
+    } catch {
+      onToast('Could not read backup JSON file', 'er');
+    }
+  };
+
+  const handleConfirmRestore = async () => {
+    if (!pendingRestore) return;
+    setRestoringBackup(true);
+    try {
+      await onRestoreBackup(pendingRestore.payload);
+      setPendingRestore(null);
+    } catch {
+      // Toast already handled by parent
+    } finally {
+      setRestoringBackup(false);
+    }
   };
 
   return (
@@ -940,6 +1036,128 @@ export const AdminSetup: React.FC<AdminSetupProps> = ({
             </div>
           )}
         </div>
+      </section>
+
+      {/* 05. Database & Backup */}
+      <section className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 shadow-sm space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-bold flex items-center gap-2">
+              <Database className="w-4 h-4 text-[var(--accent)]" />
+              <span>05. Database &amp; Backup</span>
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Monitor permanent storage and download or restore a complete JSON snapshot of subjects, students, teachers, and marks.
+            </p>
+          </div>
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold whitespace-nowrap shrink-0 border ${
+              storageMode === 'postgres'
+                ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-900 text-emerald-700 dark:text-emerald-300'
+                : 'bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-900 text-amber-700 dark:text-amber-300'
+            }`}
+          >
+            {storageMode === 'postgres' ? (
+              <>
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>PostgreSQL Cloud Connected</span>
+              </>
+            ) : (
+              <>
+                <AlertTriangle className="w-3.5 h-3.5" />
+                <span>Local File Storage</span>
+              </>
+            )}
+          </span>
+        </div>
+
+        <div
+          className={`rounded-xl border p-3.5 text-xs leading-relaxed ${
+            storageMode === 'postgres'
+              ? 'bg-emerald-50/60 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/70 text-emerald-800 dark:text-emerald-200'
+              : 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-200 dark:border-amber-900/70 text-amber-900 dark:text-amber-200'
+          }`}
+        >
+          {storageMode === 'postgres' ? (
+            <span>
+              All subjects, student enrollments, teacher logins, and marks are permanently stored in PostgreSQL and survive server restarts or redeploys.
+            </span>
+          ) : (
+            <span>
+              Currently using local file storage (<code className="font-num">data/portal-store.json</code>). On Render Free, set <code className="font-num font-bold">DATABASE_URL</code> (e.g. from Neon.tech) in Render Environment so data is permanently preserved across redeploys.
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap gap-2.5">
+          <button
+            type="button"
+            disabled={downloadingBackup}
+            onClick={handleBackupDownload}
+            className="min-h-[42px] flex items-center gap-2 rounded-xl bg-gradient-to-r from-[var(--accent)] to-[var(--accent-2)] text-[var(--accent-fg)] px-4 py-2 text-xs font-semibold whitespace-nowrap shrink-0 disabled:opacity-60"
+          >
+            <Download className="w-4 h-4" />
+            <span>{downloadingBackup ? 'Preparing Backup…' : 'Download Full Backup (.json)'}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={restoringBackup}
+            onClick={() => restoreInputRef.current?.click()}
+            className="min-h-[42px] flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2 text-xs font-semibold whitespace-nowrap shrink-0 hover:border-[var(--accent)] disabled:opacity-60"
+          >
+            <Upload className="w-4 h-4 text-[var(--accent)]" />
+            <span>Restore from Backup (.json)</span>
+          </button>
+
+          <input
+            ref={restoreInputRef}
+            type="file"
+            accept=".json,application/json"
+            onChange={handleBackupFileSelect}
+            className="hidden"
+          />
+        </div>
+
+        {pendingRestore && (
+          <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-4 space-y-3">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="text-xs space-y-1 min-w-0">
+                <b className="block text-sm text-slate-900 dark:text-white truncate">
+                  Ready to restore: {pendingRestore.fileName}
+                </b>
+                <p className="text-slate-600 dark:text-slate-300">
+                  Snapshot contains <strong className="font-num">{pendingRestore.subjects}</strong> subjects,{' '}
+                  <strong className="font-num">{pendingRestore.students}</strong> students, and{' '}
+                  <strong className="font-num">{pendingRestore.teachers}</strong> teacher accounts
+                  {pendingRestore.exportedAt
+                    ? ` (exported ${new Date(pendingRestore.exportedAt).toLocaleString()})`
+                    : ''}
+                  . Restoring replaces all current portal data and marks.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={restoringBackup}
+                onClick={handleConfirmRestore}
+                className="min-h-[38px] rounded-xl bg-rose-600 hover:bg-rose-700 text-white px-4 py-1.5 text-xs font-bold disabled:opacity-60"
+              >
+                {restoringBackup ? 'Restoring…' : 'Confirm Restore'}
+              </button>
+              <button
+                type="button"
+                disabled={restoringBackup}
+                onClick={() => setPendingRestore(null)}
+                className="min-h-[38px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
+import { Pool } from 'pg';
 
 dotenv.config();
 
@@ -73,6 +74,9 @@ interface SessionUser {
 }
 
 const sessions = new Map<string, SessionUser>();
+let pgPool: Pool | null = null;
+let storageMode: 'postgres' | 'file' = 'file';
+let saveQueue: Promise<void> = Promise.resolve();
 
 function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -194,7 +198,7 @@ function migrateLegacyStudents(parsed: PortalStore): PortalStore {
   return parsed;
 }
 
-function loadStore(): PortalStore {
+function loadFileStore(): PortalStore {
   ensureDataDir();
   if (!fs.existsSync(STORE_PATH)) {
     const initial = defaultStore();
@@ -215,13 +219,98 @@ function loadStore(): PortalStore {
   }
 }
 
-let store: PortalStore = loadStore();
+let store: PortalStore = defaultStore();
 
-function saveStore(): void {
-  ensureDataDir();
-  const tmpPath = path.resolve(DATA_DIR, `portal-store.${process.pid}.tmp`);
-  fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf8');
-  fs.renameSync(tmpPath, STORE_PATH);
+async function initStorage(): Promise<void> {
+  const dbUrl = (process.env.DATABASE_URL || '').trim();
+  if (!dbUrl) {
+    storageMode = 'file';
+    store = loadFileStore();
+    return;
+  }
+
+  try {
+    const isLocalDb = /localhost|127\.0\.0\.1/i.test(dbUrl);
+    const pool = new Pool({
+      connectionString: dbUrl,
+      ssl: isLocalDb ? undefined : { rejectUnauthorized: false },
+      max: 5,
+    });
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS portal_state (
+        id TEXT PRIMARY KEY,
+        payload JSONB NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS portal_sessions (
+        token TEXT PRIMARY KEY,
+        data JSONB NOT NULL,
+        exp BIGINT NOT NULL
+      );
+    `);
+
+    const res = await pool.query<{ payload: PortalStore }>(
+      `SELECT payload FROM portal_state WHERE id = 'main' LIMIT 1`
+    );
+
+    if (res.rows.length > 0 && res.rows[0].payload?.config) {
+      store = migrateLegacyStudents(res.rows[0].payload);
+    } else {
+      const seed = fs.existsSync(STORE_PATH) ? loadFileStore() : defaultStore();
+      store = seed;
+      await pool.query(
+        `INSERT INTO portal_state (id, payload, updated_at)
+         VALUES ('main', $1::jsonb, NOW())
+         ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
+        [JSON.stringify(store)]
+      );
+    }
+
+    // Restore non-expired sessions
+    const now = Date.now();
+    await pool.query(`DELETE FROM portal_sessions WHERE exp <= $1`, [now]);
+    const sessRes = await pool.query<{ token: string; data: SessionUser }>(
+      `SELECT token, data FROM portal_sessions WHERE exp > $1`,
+      [now]
+    );
+    for (const row of sessRes.rows) {
+      if (row.data && row.token) {
+        sessions.set(row.token, row.data);
+      }
+    }
+
+    pgPool = pool;
+    storageMode = 'postgres';
+    console.log('Connected to PostgreSQL permanent storage.');
+  } catch (err) {
+    console.error('PostgreSQL connection failed, falling back to local file store:', (err as Error).message);
+    storageMode = 'file';
+    store = loadFileStore();
+  }
+}
+
+async function saveStore(): Promise<void> {
+  const snapshot = JSON.stringify(store, null, 2);
+  saveQueue = saveQueue.then(async () => {
+    if (pgPool) {
+      await pgPool.query(
+        `INSERT INTO portal_state (id, payload, updated_at)
+         VALUES ('main', $1::jsonb, NOW())
+         ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
+        [snapshot]
+      );
+      return;
+    }
+    ensureDataDir();
+    const tmpPath = path.resolve(DATA_DIR, `portal-store.${process.pid}.tmp`);
+    fs.writeFileSync(tmpPath, snapshot, 'utf8');
+    fs.renameSync(tmpPath, STORE_PATH);
+  });
+  return saveQueue;
 }
 
 function hasAdminConfigured(): boolean {
@@ -241,9 +330,28 @@ function verifyAdminPassword(password: string): boolean {
   return verifyPassword(password, store.adminPasswordHash);
 }
 
+function persistSession(token: string, user: SessionUser): void {
+  if (!pgPool) return;
+  void pgPool
+    .query(
+      `INSERT INTO portal_sessions (token, data, exp)
+       VALUES ($1, $2::jsonb, $3)
+       ON CONFLICT (token) DO UPDATE SET data = EXCLUDED.data, exp = EXCLUDED.exp`,
+      [token, JSON.stringify(user), user.exp]
+    )
+    .catch(() => {});
+}
+
+function deletePersistedSession(token: string): void {
+  if (!pgPool) return;
+  void pgPool.query(`DELETE FROM portal_sessions WHERE token = $1`, [token]).catch(() => {});
+}
+
 function createSession(user: Omit<SessionUser, 'exp'>): string {
   const token = crypto.randomBytes(32).toString('hex');
-  sessions.set(token, { ...user, exp: Date.now() + SESSION_TTL_MS });
+  const session: SessionUser = { ...user, exp: Date.now() + SESSION_TTL_MS };
+  sessions.set(token, session);
+  persistSession(token, session);
   return token;
 }
 
@@ -256,6 +364,7 @@ function getBearerUser(req: Request): { token: string; user: SessionUser } | nul
   if (!session) return null;
   if (Date.now() > session.exp) {
     sessions.delete(token);
+    deletePersistedSession(token);
     return null;
   }
   return { token, user: session };
@@ -300,23 +409,30 @@ function sanitizeText(val: unknown, max = 120): string {
 }
 
 async function startServer() {
+  await initStorage();
+
   const app = express();
   const httpServer = http.createServer(app);
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '5mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, storageMode });
+  });
 
   app.get('/api/info', (_req, res) => {
     res.json({
       title: store.config.title,
       session: store.config.session,
       needsAdminSetup: !hasAdminConfigured(),
+      storageMode,
       college: 'ডাঃ মোসলেম উদ্দিন খান ডিগ্রি কলেজ',
       tagline: 'জ্ঞানই শক্তি',
       location: 'জয়নগর, জাজিরা, শরীয়তপুর · স্থাপিত ১৯৮৯ খ্রিঃ',
     });
   });
 
-  app.post('/api/bootstrap-admin', (req, res) => {
+  app.post('/api/bootstrap-admin', async (req, res) => {
     if (hasAdminConfigured()) {
       res.status(409).json({ error: 'Admin password is already configured' });
       return;
@@ -327,7 +443,7 @@ async function startServer() {
       return;
     }
     store.adminPasswordHash = hashPassword(password);
-    saveStore();
+    await saveStore();
     const token = createSession({ id: 'admin', role: 'admin' });
     res.json({
       token,
@@ -370,6 +486,7 @@ async function startServer() {
     const resolved = getBearerUser(req);
     if (resolved) {
       sessions.delete(resolved.token);
+      deletePersistedSession(resolved.token);
     }
     res.json({ ok: true });
   });
@@ -380,6 +497,7 @@ async function startServer() {
       const teacher = store.config.teachers.find((t) => t.id === user.id);
       if (!teacher) {
         sessions.delete(req.auth!.token);
+        deletePersistedSession(req.auth!.token);
         res.status(401).json({ error: 'Teacher account no longer exists' });
         return;
       }
@@ -390,10 +508,11 @@ async function startServer() {
       config: publicConfig(),
       marks: store.marks,
       meta: store.meta,
+      storageMode,
     });
   });
 
-  app.put('/api/marks', requireAuth, (req: AuthedRequest, res) => {
+  app.put('/api/marks', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.auth!.user;
     if (user.role !== 'teacher' || !user.subject) {
       res.status(403).json({ error: 'Only subject teachers can submit marks here' });
@@ -467,11 +586,11 @@ async function startServer() {
     }
 
     store.meta[subject.id] = new Date().toISOString();
-    saveStore();
+    await saveStore();
     res.json({ ok: true, submittedAt: store.meta[subject.id] });
   });
 
-  app.put('/api/config', requireAuth, (req: AuthedRequest, res) => {
+  app.put('/api/config', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.auth!.user;
     if (user.role !== 'admin') {
       res.status(403).json({ error: 'Administrator access required' });
@@ -586,7 +705,7 @@ async function startServer() {
     }
 
     store.config = { title, session, subjects, students, teachers };
-    saveStore();
+    await saveStore();
 
     // Update active teacher sessions
     for (const [tok, sess] of sessions.entries()) {
@@ -594,8 +713,10 @@ async function startServer() {
         const match = teachers.find((t) => t.id.toLowerCase() === sess.id.toLowerCase());
         if (!match) {
           sessions.delete(tok);
+          deletePersistedSession(tok);
         } else {
           sess.subject = match.subject;
+          persistSession(tok, sess);
         }
       }
     }
@@ -603,7 +724,166 @@ async function startServer() {
     res.json({ ok: true, config: publicConfig() });
   });
 
-  app.put('/api/account', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/backup', requireAuth, (req: AuthedRequest, res) => {
+    if (req.auth!.user.role !== 'admin') {
+      res.status(403).json({ error: 'Administrator access required' });
+      return;
+    }
+    res.json({
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      portal: {
+        config: store.config,
+        marks: store.marks,
+        meta: store.meta,
+      },
+    });
+  });
+
+  app.post('/api/restore', requireAuth, async (req: AuthedRequest, res) => {
+    if (req.auth!.user.role !== 'admin') {
+      res.status(403).json({ error: 'Administrator access required' });
+      return;
+    }
+    const rawPortal = req.body?.portal;
+    if (!rawPortal || typeof rawPortal !== 'object' || !rawPortal.config) {
+      res.status(400).json({ error: 'Invalid backup file format' });
+      return;
+    }
+
+    const rawCfg = rawPortal.config as Record<string, unknown>;
+    const title = sanitizeText(rawCfg.title, 160) || store.config.title;
+    const session = sanitizeText(rawCfg.session, 160);
+
+    const rawSubjects = Array.isArray(rawCfg.subjects) ? rawCfg.subjects : [];
+    const subjects: Subject[] = [];
+    const subjectIds = new Set<string>();
+    for (const item of rawSubjects) {
+      if (!item || typeof item !== 'object') continue;
+      const s = item as Subject;
+      const id = sanitizeText(s.id, 60);
+      const name = sanitizeText(s.name, 100);
+      if (!id || !name || subjectIds.has(id)) continue;
+      subjectIds.add(id);
+      let parts: SubjectParts | undefined;
+      let full = Math.max(1, Number(s.full) || 100);
+      if (s.parts && typeof s.parts === 'object') {
+        const cq = Math.max(0, Number(s.parts.cq) || 0);
+        const mcq = Math.max(0, Number(s.parts.mcq) || 0);
+        const pr = Math.max(0, Number(s.parts.pr) || 0);
+        if (cq + mcq + pr > 0) {
+          parts = { cq, mcq, pr };
+          full = cq + mcq + pr;
+        }
+      }
+      const obj: Subject = { id, name, full };
+      if (s.grp) obj.grp = sanitizeText(s.grp, 60);
+      if (parts) obj.parts = parts;
+      subjects.push(obj);
+    }
+
+    const rawStudents = Array.isArray(rawCfg.students) ? rawCfg.students : [];
+    const students: Student[] = [];
+    const rollSet = new Set<string>();
+    for (const item of rawStudents) {
+      if (!item || typeof item !== 'object') continue;
+      const st = item as Student;
+      const roll = sanitizeRoll(st.roll);
+      const name = sanitizeText(st.name, 120);
+      if (!roll || !name || rollSet.has(roll)) continue;
+      rollSet.add(roll);
+      const assigned = Array.isArray(st.subjects)
+        ? Array.from(
+            new Set(
+              st.subjects
+                .map((sid) => sanitizeText(sid, 60))
+                .filter((sid) => sid && subjectIds.has(sid))
+            )
+          )
+        : subjects.filter((s) => !s.grp || s.grp === (st.grp || '')).map((s) => s.id);
+      students.push({ roll, name, subjects: assigned });
+    }
+
+    const cleanSubjects = subjects.map(({ grp: _grp, ...rest }) => rest);
+
+    const rawTeachers = Array.isArray(rawCfg.teachers) ? rawCfg.teachers : [];
+    const teachers: StoredTeacher[] = [];
+    const teacherIdSet = new Set<string>();
+    for (const item of rawTeachers) {
+      if (!item || typeof item !== 'object') continue;
+      const t = item as StoredTeacher;
+      const id = sanitizeText(t.id, 60);
+      const subject = sanitizeText(t.subject, 60);
+      const passwordHash = typeof t.passwordHash === 'string' ? t.passwordHash : '';
+      if (!id || id.toLowerCase() === 'admin' || !subjectIds.has(subject) || !passwordHash.includes(':')) {
+        continue;
+      }
+      if (teacherIdSet.has(id.toLowerCase())) continue;
+      teacherIdSet.add(id.toLowerCase());
+      teachers.push({ id, subject, passwordHash });
+    }
+
+    const rawMarks =
+      rawPortal.marks && typeof rawPortal.marks === 'object' && !Array.isArray(rawPortal.marks)
+        ? (rawPortal.marks as Record<string, unknown>)
+        : {};
+    const marks: Record<string, Record<string, number>> = {};
+    for (const [key, mapVal] of Object.entries(rawMarks)) {
+      const baseSubId = key.split('.')[0];
+      if (!subjectIds.has(baseSubId) || !mapVal || typeof mapVal !== 'object' || Array.isArray(mapVal)) {
+        continue;
+      }
+      const cleanMap: Record<string, number> = {};
+      for (const [roll, score] of Object.entries(mapVal as Record<string, unknown>)) {
+        const cleanRoll = sanitizeRoll(roll);
+        const num = Number(score);
+        if (rollSet.has(cleanRoll) && Number.isFinite(num) && num >= 0) {
+          cleanMap[cleanRoll] = Math.round(num * 100) / 100;
+        }
+      }
+      marks[key] = cleanMap;
+    }
+
+    const rawMeta =
+      rawPortal.meta && typeof rawPortal.meta === 'object' && !Array.isArray(rawPortal.meta)
+        ? (rawPortal.meta as Record<string, unknown>)
+        : {};
+    const meta: Record<string, string> = {};
+    for (const [subId, ts] of Object.entries(rawMeta)) {
+      if (subjectIds.has(subId) && typeof ts === 'string') {
+        meta[subId] = ts.slice(0, 64);
+      }
+    }
+
+    store.config = { title, session, subjects: cleanSubjects, students, teachers };
+    store.marks = marks;
+    store.meta = meta;
+    await saveStore();
+
+    for (const [tok, sess] of sessions.entries()) {
+      if (sess.role === 'teacher') {
+        const match = teachers.find((t) => t.id.toLowerCase() === sess.id.toLowerCase());
+        if (!match) {
+          sessions.delete(tok);
+          deletePersistedSession(tok);
+        } else {
+          sess.subject = match.subject;
+          persistSession(tok, sess);
+        }
+      }
+    }
+
+    res.json({
+      ok: true,
+      summary: {
+        subjects: cleanSubjects.length,
+        students: students.length,
+        teachers: teachers.length,
+      },
+    });
+  });
+
+  app.put('/api/account', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.auth!.user;
     const current = typeof req.body?.current === 'string' ? req.body.current : '';
     const newId = sanitizeText(req.body?.id, 60);
@@ -629,7 +909,7 @@ async function startServer() {
           return;
         }
         store.adminPasswordHash = hashPassword(newPassword);
-        saveStore();
+        await saveStore();
       }
       res.json({ ok: true, id: 'admin' });
       return;
@@ -660,6 +940,7 @@ async function startServer() {
       }
       teacher.id = newId;
       user.id = newId;
+      persistSession(req.auth!.token, user);
     }
 
     if (newPassword) {
@@ -670,7 +951,7 @@ async function startServer() {
       teacher.passwordHash = hashPassword(newPassword);
     }
 
-    saveStore();
+    await saveStore();
     res.json({ ok: true, id: teacher.id });
   });
 
@@ -693,7 +974,7 @@ async function startServer() {
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Result Portal server listening on http://0.0.0.0:${PORT}`);
+    console.log(`Result Portal server listening on http://0.0.0.0:${PORT} (${storageMode})`);
   });
 }
 

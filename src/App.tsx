@@ -87,6 +87,7 @@ export default function App() {
     session: 'HSC Result Portal',
     needsAdminSetup: false,
   });
+  const [storageMode, setStorageMode] = useState<'postgres' | 'file'>('file');
   const [user, setUser] = useState<PortalUser | null>(null);
   const [config, setConfig] = useState<PortalConfig>(EMPTY_CONFIG);
   const [adminDraft, setAdminDraft] = useState<PortalConfig>(EMPTY_CONFIG);
@@ -202,6 +203,9 @@ export default function App() {
     setConfig(payload.config);
     setMarks(payload.marks || {});
     setMeta(payload.meta || {});
+    if (payload.storageMode) {
+      setStorageMode(payload.storageMode);
+    }
 
     if (payload.user.role === 'admin') {
       if (!adminDirtyRef.current) {
@@ -250,6 +254,9 @@ export default function App() {
       try {
         const res = await apiFetch<PortalInfo>('info', 'GET', undefined, baseOverride, '');
         setInfo(res);
+        if (res.storageMode) {
+          setStorageMode(res.storageMode);
+        }
       } catch {
         // Offline fallback: use cached info if present
       }
@@ -462,6 +469,57 @@ export default function App() {
       setSaving(false);
     }
   }, [adminDraft, apiFetch, refreshData, showToast]);
+
+  const handleDownloadBackup = useCallback(async () => {
+    try {
+      const backup = await apiFetch<{
+        version: number;
+        exportedAt: string;
+        portal: unknown;
+      }>('backup', 'GET');
+      const blob = new Blob([JSON.stringify(backup, null, 2)], {
+        type: 'application/json',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `dmuk-portal-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast('Full portal backup downloaded', 'ok');
+    } catch (err) {
+      const msg = (err as Error).message || 'Backup download failed';
+      showToast(msg, 'er');
+      throw err;
+    }
+  }, [apiFetch, showToast]);
+
+  const handleRestoreBackup = useCallback(
+    async (payload: unknown) => {
+      try {
+        const res = await apiFetch<{
+          ok: boolean;
+          summary: { subjects: number; students: number; teachers: number };
+        }>('restore', 'POST', payload);
+        setAdminDirty(false);
+        setError('');
+        await refreshData();
+        showToast(
+          `Restored ${res.summary.students} students and ${res.summary.subjects} subjects`,
+          'ok'
+        );
+        return res.summary;
+      } catch (err) {
+        const msg = (err as Error).message || 'Restore failed';
+        setError(msg);
+        showToast(msg, 'er');
+        throw err;
+      }
+    },
+    [apiFetch, refreshData, showToast]
+  );
 
   const handleSubmitTeacher = useCallback(async () => {
     if (!user?.subject) return;
@@ -791,10 +849,13 @@ export default function App() {
             ) : (
               <AdminSetup
                 draft={adminDraft}
+                storageMode={storageMode}
                 onChange={(next) => {
                   setAdminDraft(next);
                   setAdminDirty(true);
                 }}
+                onDownloadBackup={handleDownloadBackup}
+                onRestoreBackup={handleRestoreBackup}
                 onToast={showToast}
               />
             )

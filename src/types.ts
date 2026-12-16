@@ -45,6 +45,7 @@ export interface PortalInfo {
   title: string;
   session: string;
   needsAdminSetup?: boolean;
+  storageMode?: 'postgres' | 'file';
   college?: string;
   tagline?: string;
   location?: string;
@@ -55,6 +56,7 @@ export interface PortalDataPayload {
   config: PortalConfig;
   marks: Record<string, Record<string, number>>;
   meta: Record<string, string>;
+  storageMode?: 'postgres' | 'file';
 }
 
 export type ThemeMode = 'light' | 'dark';
