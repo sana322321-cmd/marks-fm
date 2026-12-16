@@ -1,0 +1,6 @@
+{
+  "name": "Result Portal App",
+  "description": "Mobile-first Progressive Web App and Web-to-App ready result management portal for Dr. Moslem Uddin Khan Degree College.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

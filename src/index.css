@@ -1,0 +1,305 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --accent: #9a7424;
+    --accent-2: #c79a3b;
+    --accent-fg: #ffffff;
+    --gold: #b8892d;
+    --side-bg: #0c1018;
+    --font-sans: "Plus Jakarta Sans", "Hind Siliguri", system-ui, -apple-system, sans-serif;
+    --font-display: "Playfair Display", "Hind Siliguri", Georgia, serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html[data-pal="navy"] {
+    --accent: #1e3a8a;
+    --accent-2: #2563eb;
+    --side-bg: #0b1630;
+  }
+  html[data-pal="emerald"] {
+    --accent: #047857;
+    --accent-2: #0d9488;
+    --side-bg: #052019;
+  }
+  html[data-pal="sapphire"] {
+    --accent: #1d4ed8;
+    --accent-2: #0284c7;
+    --side-bg: #08122e;
+  }
+  html[data-pal="ruby"] {
+    --accent: #be123c;
+    --accent-2: #e11d48;
+    --side-bg: #1c0810;
+  }
+  html[data-pal="graphite"] {
+    --accent: #3f3f46;
+    --accent-2: #52525b;
+    --side-bg: #141417;
+  }
+
+  html.dark[data-pal="gold"] {
+    --accent: #d9b568;
+    --accent-2: #f0d28f;
+    --accent-fg: #1a1200;
+  }
+  html.dark[data-pal="navy"] {
+    --accent: #60a5fa;
+    --accent-2: #38bdf8;
+    --accent-fg: #081226;
+  }
+  html.dark[data-pal="emerald"] {
+    --accent: #34d399;
+    --accent-2: #2dd4bf;
+    --accent-fg: #042016;
+  }
+  html.dark[data-pal="sapphire"] {
+    --accent: #60a5fa;
+    --accent-2: #38bdf8;
+    --accent-fg: #06122c;
+  }
+  html.dark[data-pal="ruby"] {
+    --accent: #fb7185;
+    --accent-2: #f472b6;
+    --accent-fg: #20060e;
+  }
+  html.dark[data-pal="graphite"] {
+    --accent: #d4d4d8;
+    --accent-2: #a1a1aa;
+    --accent-fg: #111114;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    scroll-padding-top: env(safe-area-inset-top, 0px);
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior: none;
+  }
+
+  body {
+    margin: 0;
+    overflow-x: clip;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button,
+  a,
+  input,
+  select,
+  textarea {
+    touch-action: manipulation;
+  }
+}
+
+.cv-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 176px;
+}
+
+.cv-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 58px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+/* Print layout for Consolidated Result Sheet & Academic Report Cards */
+.print-root {
+  display: none;
+}
+
+@media print {
+  @page sheet {
+    size: A4 landscape;
+    margin: 10mm;
+  }
+  @page card {
+    size: A4 portrait;
+    margin: 12mm;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #111827 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  body.print-sheet {
+    page: sheet;
+  }
+  body.print-card {
+    page: card;
+  }
+
+  body.print-sheet #root > .app-shell,
+  body.print-card #root > .app-shell,
+  .no-print {
+    display: none !important;
+  }
+
+  body.print-sheet .print-root,
+  body.print-card .print-root {
+    display: block !important;
+    background: #ffffff;
+    color: #111827;
+  }
+
+  .print-card-page {
+    page-break-after: always;
+    break-after: page;
+  }
+  .print-card-page:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+}
+
+/* Report Card styling (screen modal + print) */
+.rc-sheet {
+  --gd: #b8892d;
+  --nv: #0f1b3d;
+  background: #fffdf8;
+  color: #1b2440;
+  border-radius: 10px;
+  padding: 10px;
+  font-family: var(--font-sans);
+  font-size: 13px;
+}
+
+.rc-border {
+  border: 2.5px solid var(--gd);
+  padding: 5px;
+}
+
+.rc-inner {
+  border: 1px solid var(--gd);
+  padding: 26px 28px 20px;
+  position: relative;
+  overflow: hidden;
+  background: radial-gradient(500px 220px at 50% 0, rgba(184, 137, 45, 0.1), transparent);
+}
+
+.rc-watermark {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  opacity: 0.06;
+  pointer-events: none;
+}
+
+.rc-watermark img {
+  width: 58%;
+  max-width: 340px;
+  filter: grayscale(1);
+}
+
+.rc-table {
+  width: 100%;
+  border-collapse: collapse;
+  position: relative;
+}
+
+.rc-table th,
+.rc-table td {
+  padding: 8px 6px;
+  text-align: center;
+  border-bottom: 1px solid #e6dfcc;
+  color: #1b2440;
+}
+
+.rc-table th {
+  background: var(--nv) !important;
+  color: #ffffff !important;
+  font-size: 10px;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+  border: 0;
+}
+
+.rc-table td.left,
+.rc-table th.left {
+  text-align: left;
+  padding-left: 12px;
+}
+
+.rc-table tbody tr:nth-child(even) td {
+  background: #f8f4e8;
+}
+
+.rc-table tfoot td {
+  font-weight: 800;
+  border-top: 2px solid var(--nv);
+  border-bottom: 0;
+  color: var(--nv);
+  font-size: 13.5px;
+}
+
+/* Consolidated landscape print sheet */
+.rs-doc {
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  color: #111827;
+}
+.rs-doc table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.rs-doc thead {
+  display: table-header-group;
+}
+.rs-doc tr {
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+.rs-doc th {
+  background: #0f1b3d !important;
+  color: #ffffff !important;
+  padding: 6px 4px;
+  font-size: 9.5px;
+  border: 1px solid #0f1b3d;
+}
+.rs-doc td {
+  border: 1px solid #cbd5e1;
+  padding: 4.5px 4px;
+  text-align: center;
+  background: #ffffff;
+}
+.rs-doc tbody tr:nth-child(even) td {
+  background: #f3f6fb;
+}
+.rs-doc td.left,
+.rs-doc th.left {
+  text-align: left;
+  padding-left: 8px;
+}
